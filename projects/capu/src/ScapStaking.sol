@@ -89,8 +89,23 @@ contract ScapStaking is
     ///         streaming and every exit path (unstake / burn / claim) keep running.
     bool public mintPaused;
 
+    // ---------- Orphan redemption (added in upgrade v4) ----------
+    /// @notice The single wallet allowed to call redeemOrphanedBacking. address(0) = closed.
+    /// @dev    Packs into the same slot as `mintPaused` (bool + address = 21 bytes), so it takes no
+    ///         slot from the gap below. Cleared automatically after one successful redemption.
+    address public orphanRedeemer;
+
+    /// @notice True once redeemOrphanedBacking has succeeded. From then on the redeemer can never
+    ///         be designated again, so the redemption is one-shot for the life of the contract.
+    /// @dev    Packs into the same slot as `mintPaused` and `orphanRedeemer` (22 bytes).
+    bool public orphanRedemptionDone;
+
+    /// @notice keccak256(abi.encode(minters)) of the exact minter list the admin approved. The
+    ///         redeemer cannot redeem against any other list. Takes one slot from the gap below.
+    bytes32 public orphanMintersHash;
+
     /// @dev Reserved storage slots for future upgrades.
-    uint256[41] private __gap;
+    uint256[40] private __gap;
 
     // ---------- Initializer ----------
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -159,13 +174,18 @@ contract ScapStaking is
         }
 
         if (user != address(0)) {
-            uint256 bal = balanceOf(user);
-            if (bal > 0) {
-                rewards[user] += Math.mulDiv(bal, acc - userRewardPerSharePaid[user], SCALE);
-            }
-            userRewardPerSharePaid[user] = acc;
+            _checkpoint(user, acc);
         }
         _;
+    }
+
+    /// @dev Snapshots `user`'s pending reward against an already-updated accumulator `acc`.
+    function _checkpoint(address user, uint256 acc) internal {
+        uint256 bal = balanceOf(user);
+        if (bal > 0) {
+            rewards[user] += Math.mulDiv(bal, acc - userRewardPerSharePaid[user], SCALE);
+        }
+        userRewardPerSharePaid[user] = acc;
     }
 
     /// @dev Reverts if the contract no longer holds enough CAP to back every staker's principal
@@ -299,6 +319,70 @@ contract ScapStaking is
         emit RewardClaimed(msg.sender, amount);
     }
 
+    // ---------- Orphan redemption ----------
+    /// @notice Redeem the CAP backing of minters who no longer hold the CAPU they minted (they sold
+    ///         it instead of burning it, and with the CAPU liquidity gone they cannot buy it back).
+    ///         Callable once for the life of the contract, only by `orphanRedeemer` and only with
+    ///         the exact minter list the admin approved (orphanMintersHash). The caller's ENTIRE
+    ///         CAPU wallet balance is burned, and the orphaned CAP of every listed minter is sent
+    ///         to the caller.
+    /// @dev    Per minter, only the part of the lock that none of their remaining CAPU can redeem is
+    ///         taken (see orphanedBackingOf). Their reward is checkpointed first and stays claimable,
+    ///         and any CAPU they still hold keeps exactly the backing burnAndUnlockScap would give it.
+    ///         The released CAP is the listed minters' orphaned backing; it is NOT priced per CAPU
+    ///         burned. Every other staker, unbonding and reward balance is untouched, and the call
+    ///         ends with the usual solvency check.
+    /// @param  minters   minters whose orphaned backing to release; must hash to orphanMintersHash.
+    ///                   Entries with nothing orphaned (or repeated entries) are skipped.
+    /// @param  minCapOut revert unless at least this much CAP is released.
+    function redeemOrphanedBacking(address[] calldata minters, uint256 minCapOut)
+        external
+        nonReentrant
+        whenNotPaused
+        updateReward(address(0))
+        returns (uint256 capuBurned, uint256 capReleased)
+    {
+        address redeemer = orphanRedeemer;
+        if (redeemer == address(0) || msg.sender != redeemer) revert NotOrphanRedeemer();
+        // Only the exact list the admin approved: the redeemer cannot add or swap minters.
+        if (keccak256(abi.encode(minters)) != orphanMintersHash) revert OrphanMintersMismatch();
+
+        capuBurned = IERC20(address(capu)).balanceOf(msg.sender);
+        if (capuBurned == 0) revert ZeroAmount();
+
+        uint256 acc = accRewardPerShare;
+        for (uint256 i = 0; i < minters.length; i++) {
+            address minter = minters[i];
+            if (minter == msg.sender) revert InvalidMinter(minter);
+
+            (uint256 scapOrphaned, uint256 capuOrphaned) = orphanedBackingOf(minter);
+            if (scapOrphaned == 0) continue;
+
+            _checkpoint(minter, acc); // reward earned so far stays with the minter
+            lockedScap[minter] -= scapOrphaned;
+            mintedCapuOf[minter] -= capuOrphaned;
+            _burn(minter, scapOrphaned);
+            capReleased += scapOrphaned;
+
+            emit OrphanedBackingRedeemed(msg.sender, minter, capuOrphaned, scapOrphaned);
+        }
+
+        if (capReleased == 0) revert NothingOrphaned();
+        if (capReleased < minCapOut) revert InsufficientCapOut(capReleased, minCapOut);
+
+        // One-shot for good: setOrphanRedeemer reverts once this flag is set.
+        orphanRedemptionDone = true;
+        orphanRedeemer = address(0);
+        orphanMintersHash = bytes32(0);
+        emit OrphanRedeemerUpdated(redeemer, address(0), bytes32(0));
+
+        capu.burn(msg.sender, capuBurned);
+        capToken.safeTransfer(msg.sender, capReleased);
+
+        _requireSolvent();
+        emit OrphanRedemption(msg.sender, capuBurned, capReleased);
+    }
+
     // ---------- ERC20 transfers ----------
     /// @dev sCAP is non-transferable: only mint (from == 0) and burn (to == 0) are allowed.
     ///      Blocking transfers keeps the Synthetix reward accounting sound, since every balance
@@ -333,6 +417,25 @@ contract ScapStaking is
     function unbondingOf(address user) external view returns (uint256 amount, uint256 readyAt) {
         UnbondingInfo memory info = _unbondings[user];
         return (info.amount, info.readyAt);
+    }
+
+    /// @notice The part of `minter`'s locked sCAP that none of the CAPU they still hold can redeem.
+    /// @dev    held = CAPU in the minter's wallet + staked on Capu + cooling down on Capu, capped at
+    ///         mintedCapuOf. The minter keeps ceil(locked × held / minted) — at least what
+    ///         burnAndUnlockScap(held) would pay out — and the rest is orphaned.
+    /// @return scapOrphaned sCAP (= CAP) that would be released.
+    /// @return capuOrphaned CAPU minted by `minter` that they no longer hold.
+    function orphanedBackingOf(address minter) public view returns (uint256 scapOrphaned, uint256 capuOrphaned) {
+        uint256 minted = mintedCapuOf[minter];
+        if (minted == 0) return (0, 0);
+
+        (uint256 cooling,) = capu.cooldownOf(minter);
+        uint256 held = IERC20(address(capu)).balanceOf(minter) + capu.stakedOf(minter) + cooling;
+        if (held >= minted) return (0, 0);
+
+        uint256 locked = lockedScap[minter];
+        uint256 kept = Math.mulDiv(locked, held, minted, Math.Rounding.Ceil);
+        return (locked - kept, minted - held);
     }
 
     // ---------- Admin ----------
@@ -395,6 +498,20 @@ contract ScapStaking is
     function setMintPaused(bool paused_) external onlyRole(DEFAULT_ADMIN_ROLE) {
         mintPaused = paused_;
         emit MintPausedUpdated(paused_);
+    }
+
+    /// @notice Designate the one wallet allowed to call redeemOrphanedBacking, together with the
+    ///         exact minter list it may redeem against (address(0) closes it).
+    /// @dev    Reverts once a redemption has succeeded: the feature can never be reopened.
+    /// @param  redeemer    wallet allowed to redeem; address(0) closes the redemption.
+    /// @param  mintersHash keccak256(abi.encode(minters)) of the approved list, in call order.
+    function setOrphanRedeemer(address redeemer, bytes32 mintersHash) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        if (orphanRedemptionDone) revert OrphanRedemptionClosed();
+        if (redeemer == address(0)) mintersHash = bytes32(0);
+        address old = orphanRedeemer;
+        orphanRedeemer = redeemer;
+        orphanMintersHash = mintersHash;
+        emit OrphanRedeemerUpdated(old, redeemer, mintersHash);
     }
 
     function pause() external onlyRole(DEFAULT_ADMIN_ROLE) {

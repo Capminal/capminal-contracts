@@ -254,6 +254,9 @@ UUPS upgradeable ERC20 (sCAP = **non-transferable** receipt token — see §3.1;
 | `setUnbondingDuration(d)` | `DEFAULT_ADMIN_ROLE` | Tune unbonding |
 | `setMintRateParams(base, power, target)` | `DEFAULT_ADMIN_ROLE` | Recalibrate the curve |
 | `setMintPaused(bool)` | `DEFAULT_ADMIN_ROLE` | Close/reopen **only** `lockAndMintCapu`; CAP staking, rewards and every exit stay open |
+| `setOrphanRedeemer(addr, mintersHash)` | `DEFAULT_ADMIN_ROLE` | Designate the one wallet allowed to call `redeemOrphanedBacking`, plus the hash of the exact minter list it may use; reverts once a redemption has run (see 6.4) |
+| `redeemOrphanedBacking(minters, minCapOut)` | `orphanRedeemer` only, once ever | Burn the caller's whole CAPU balance and send it the orphaned CAP backing of the approved minters |
+| `orphanedBackingOf(minter)` | view | Locked sCAP that none of the minter's remaining CAPU (wallet + staked + cooling on Capu) can redeem |
 | `pause / unpause` | `DEFAULT_ADMIN_ROLE` | Halt value-adding mutations (`stake` + `lockAndMintCapu`; exits stay open) |
 | `upgradeToAndCall` | `DEFAULT_ADMIN_ROLE` | UUPS upgrade |
 
@@ -274,6 +277,24 @@ function _update(from, to, value) internal override {
   balance change is checkpointed by `stake`/`initiateUnstake`, so a transfer can never move
   un-snapshotted reward entitlement (which would otherwise let a fresh receiver drain the pool).
 
+### 6.4 Orphan redemption (one-shot, already executed)
+
+Some minters sold their CAPU instead of burning it. Once the CAPU liquidity was removed they could no
+longer buy it back, so their locked sCAP could never be unlocked. `redeemOrphanedBacking` let one
+admin-designated wallet (the CAPU LP wallet) burn its entire CAPU balance and receive that backing.
+
+- Per minter only the **orphaned** part is taken: `locked − ceil(locked × held / minted)`, where
+  `held` = CAPU in the minter's wallet + staked + cooling down on Capu. Any CAPU a minter still holds
+  keeps exactly the backing `burnAndUnlockScap` would pay for it.
+- The redeemer can only use the minter list the admin approved (`orphanMintersHash` =
+  `keccak256(abi.encode(minters))`, same order).
+- The minter's accrued reward is checkpointed first and stays claimable. Free sCAP, unbonding and
+  every other staker are untouched, and the call ends with the solvency check.
+- After one successful call `orphanRedemptionDone` is `true` and `setOrphanRedeemer` reverts for good.
+
+Executed on Base mainnet in tx `0x0572a00b7f0c773530be31da02dd1c4b41f99b0c77cc7986e9b9c5e96ff55635`
+(block 72,789,093): 41.3359 CAPU burned, 28,038,564.01 CAP released from 19 minters.
+
 ---
 
 ## 7. Build, test, deploy
@@ -291,6 +312,7 @@ Test suites:
 - `Capu.t.sol` — role gating, stake/unstake/cooldown, pause
 - `ScapStaking.t.sol` — stake/lock/mint/burn/unlock, reward streaming, protocol cut, locked-transfer guard
 - `MintPause.t.sol` — `mintPaused` closes only `lockAndMintCapu`; stake / rewards / unstake / burn stay open
+- `OrphanRedemption.t.sol` — orphan redemption takes only orphaned backing, keeps rewards and remaining CAPU backing, approved list only, once ever (fuzz)
 - `Integration.t.sol` — full E2E user journey
 
 ### 7.2 Deployment overview
@@ -346,6 +368,7 @@ LPs should understand the trade-off: CAPU sitting in a pool **is not staked**, s
 | Reward token | **Only CAP** | Minimal state, smallest attack surface. Multi-token can be added via UUPS upgrade |
 | Pause scope | **Both contracts** | Admin halts user mutations on Capu and ScapStaking independently |
 | Mint-only switch | `ScapStaking.mintPaused` | Stop new CAPU issuance without stopping CAP staking; pair with `Capu.pause()` to also close CAPU staking |
+| Orphan redemption | `ScapStaking.redeemOrphanedBacking` | One-shot, admin-approved redeemer + minter-list hash; already executed and permanently closed (`orphanRedemptionDone`) |
 | Mint rate guards | None on `setMintRateParams` (any value accepted) | Admin trusted; add `minBaseRate` guard rails in V2 |
 
 **Tech debt to address before mainnet TVL > $1M or external audit:**
@@ -370,6 +393,7 @@ projects/capu/                                    ← you are here
 ├── test/
 │   ├── MintRate.t.sol, Capu.t.sol
 │   ├── ScapStaking.t.sol, Integration.t.sol, FeeOnTransfer.t.sol, MintPause.t.sol
+│   ├── OrphanRedemption.t.sol
 │   └── helpers/{Fixture,MockERC20,MockTaxERC20}.sol
 └── lib/                                          ← OZ upgradeable, PRBMath, forge-std
 ```
